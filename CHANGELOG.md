@@ -3,6 +3,47 @@
 All notable changes to Dictata are documented here.
 Format loosely based on [Keep a Changelog](https://keepachangelog.com/).
 
+## [0.2.0] — 2026-10-22
+
+Still **Windows 10/11 only**.
+
+### Features
+
+- **Multi-backend speech recognition**: besides Whisper (ggml), Dictata can now
+  run **Parakeet**, **SenseVoice**, **Moonshine** and **Zipformer** models
+  (ONNX). The backend is picked automatically from the installed model: a
+  `.bin` file is a Whisper model, an ONNX model folder is recognised by its
+  files. ONNX Runtime is linked statically, but the executable now needs
+  `DirectML.dll`, shipped next to it in both packages: keep both files
+  together.
+- **Curated ONNX model catalog** in Settings, with download progress. A
+  downloaded model is checked before being reported as installed, so a
+  repository with the wrong layout is rejected instead of failing at load time.
+- Parakeet can use the GPU through **DirectML**, falling back to CPU.
+- **Silence skipping (VAD) now works with every backend** and also applies to
+  **Transcribe a file**, still controlled by the single existing VAD setting
+  (off by default).
+
+### Fixes
+
+- The Silero VAD returned near-zero speech probability on clear speech (missing
+  audio context between windows), so it skipped real speech.
+- ONNX model downloads: external weight files (`.onnx.data`) were left out of
+  the bundle, and the progress bar stayed at 0 %.
+- ONNX backends transcribe long audio in windows of at most 32 s to keep memory
+  use bounded.
+
+### Known limitations
+
+- Requires the **Microsoft Visual C++ Redistributable (x64)**, already present
+  on most PCs. If Windows reports `VCRUNTIME140.dll` or `MSVCP140.dll` missing,
+  install it from https://aka.ms/vs/17/release/vc_redist.x64.exe
+- The GPU package needs a Vulkan-capable graphics driver; otherwise use the
+  `-cpu` package.
+- The executable is larger (ONNX Runtime is embedded) and still **not**
+  code-signed — Windows SmartScreen warns on first run.
+- Downloaded models are not checksum-verified.
+
 ## [0.1.0] — 2026-07-25
 
 First public release. **Windows 10/11 only** — see [LINUX.md](LINUX.md) for the

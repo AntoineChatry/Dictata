@@ -77,15 +77,19 @@ if (-not (Test-Path $outPath)) { New-Item -ItemType Directory -Path $outPath | O
 $variants = @()
 if ($Variant -eq 'both') { $variants = @('gpu', 'cpu') } else { $variants = @($Variant) }
 
+# Every engine backend ships in both variants. Only the GPU variant uses
+# DirectML for Parakeet.
+$backends = 'sensevoice,moonshine,zipformer,vad'
+
 foreach ($v in $variants) {
     Step "Building release ($v)"
     if ($v -eq 'cpu') {
         # `whisper` is the app's transcription backend; without it the engine has
         # no backend and cannot transcribe. It is not in `default` (that pulls
         # `vulkan`), so the CPU build must enable it explicitly.
-        & cargo build --release --no-default-features --features whisper
+        & cargo build --release --no-default-features --features "whisper,parakeet,$backends"
     } else {
-        & cargo build --release
+        & cargo build --release --features "vulkan,parakeet-directml,$backends"
     }
     if ($LASTEXITCODE -ne 0) { Fail "build failed ($v)" }
 
@@ -115,6 +119,12 @@ foreach ($v in $variants) {
     New-Item -ItemType Directory -Path $stage | Out-Null
 
     Copy-Item $exe (Join-Path $stage 'dictata.exe')
+    # Imported by the exe in both variants: ort's prebuilt static ONNX Runtime
+    # links DirectML whatever the features. Without a recent enough copy next
+    # to the exe, Windows may refuse to start it. Placed there by copy-dylibs.
+    $dml = Join-Path $targetDir 'release\DirectML.dll'
+    if (-not (Test-Path $dml)) { Fail "DirectML.dll not found: $dml" }
+    Copy-Item $dml (Join-Path $stage 'DirectML.dll')
     Copy-Item (Join-Path $root 'README.md') $stage
     Copy-Item (Join-Path $root 'LICENSE') $stage
     if (Test-Path (Join-Path $root 'CHANGELOG.md')) {

@@ -1,0 +1,62 @@
+# Builds the Windows packages and publishes them as a GitHub release when a
+# version tag is pushed:  git tag v0.2.0 && git push origin v0.2.0
+# The build itself is scripts/release-windows.ps1, the same recipe as a local
+# release. Release notes are the matching section of CHANGELOG.md.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Short target dir: whisper.cpp's Vulkan build exceeds MAX_PATH otherwise
+      # (locally done by .cargo/config.toml, which is not in git).
+      CARGO_TARGET_DIR: C:\t
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Vulkan SDK
+        uses: jakoch/install-vulkan-sdk-action@v1
+        with:
+          vulkan_version: 1.4.350.0
+          install_runtime: false
+          cache: true
+
+      - name: Check tag matches Cargo.toml version
+        shell: pwsh
+        run: |
+          $version = (cargo metadata --format-version 1 --no-deps | ConvertFrom-Json).packages |
+            Where-Object name -eq 'dictata' | Select-Object -ExpandProperty version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            Write-Error "tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+            exit 1
+          }
+
+      - name: Build packages
+        shell: pwsh
+        run: scripts/release-windows.ps1 -Variant both
+
+      - name: Extract release notes
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME.TrimStart('v')
+          $text = Get-Content CHANGELOG.md -Raw
+          $m = [regex]::Match($text, "(?ms)^## \[$([regex]::Escape($version))\][^\n]*\n(.*?)(?=^## \[|\z)")
+          if (-not $m.Success) { Write-Error "no CHANGELOG.md section for $version"; exit 1 }
+          $m.Groups[1].Value.Trim() | Out-File -Encoding utf8 notes.md
+
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME (Get-ChildItem dist/*.zip, dist/*.sha256).FullName `
+            --title "Dictata $($env:GITHUB_REF_NAME.TrimStart('v'))" --notes-file notes.md
