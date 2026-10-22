@@ -8,7 +8,7 @@ on the multi-backend
 [whisper.cpp](https://github.com/ggerganov/whisper.cpp) by default, with optional
 ONNX backends (Parakeet, SenseVoice, Moonshine, Zipformer).
 
-Current release: **v0.1.0** — see [CHANGELOG.md](CHANGELOG.md).
+Current release: **v0.2.0** — see [CHANGELOG.md](CHANGELOG.md).
 
 ## Features
 

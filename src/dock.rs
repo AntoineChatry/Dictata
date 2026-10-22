@@ -90,7 +90,7 @@ impl Dock {
         painter.rect_stroke(
             rect,
             RADIUS * s,
-            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
+            Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 26)),
             StrokeKind::Inside,
         );
 

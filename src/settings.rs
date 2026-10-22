@@ -279,7 +279,7 @@ pub fn apply_theme(ctx: &egui::Context) {
     visuals.widgets.active.corner_radius = CornerRadius::same(5);
     visuals.widgets.open.corner_radius = CornerRadius::same(5);
     visuals.selection.bg_fill = ACCENT.gamma_multiply(0.45);
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
+    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
     visuals.popup_shadow = egui::epaint::Shadow {
         offset: [0, 6], blur: 18, spread: 0,
         color: Color32::from_black_alpha(120),
@@ -314,7 +314,7 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
 fn card<R>(ui: &mut egui::Ui, title: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::Frame::NONE
         .fill(CARD)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
         .corner_radius(14.0)
         .inner_margin(18.0)
         .shadow(egui::epaint::Shadow {
@@ -367,7 +367,7 @@ fn draw_icon(p: &egui::Painter, r: Rect, kind: IconKind, col: Color32) {
     let s = r.width();
     let o = r.min;
     let pt = |fx: f32, fy: f32| Pos2::new(o.x + fx * s, o.y + fy * s);
-    let st = Stroke::new(1.6, col);
+    let st = Stroke::new(1.6_f32, col);
     let line = |a: Pos2, b: Pos2| p.line_segment([a, b], st);
     match kind {
         IconKind::Home => {
@@ -492,7 +492,7 @@ fn key_chips(ui: &mut egui::Ui, tokens: &[&str]) {
         let galley = ui.painter().layout_no_wrap(label.clone(), fid.clone(), TEXT);
         let (chip, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 16.0, 22.0), egui::Sense::hover());
         ui.painter().rect_filled(chip, 5.0, Color32::from_rgb(0x34, 0x34, 0x3c));
-        ui.painter().rect_stroke(chip, CornerRadius::same(5), Stroke::new(1.0, INPUT_BORDER), StrokeKind::Inside);
+        ui.painter().rect_stroke(chip, CornerRadius::same(5), Stroke::new(1.0_f32, INPUT_BORDER), StrokeKind::Inside);
         ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, label, fid.clone(), TEXT);
     }
 }
@@ -504,7 +504,7 @@ fn shortcut_edit(ui: &mut egui::Ui, st: &mut SettingsState) -> bool {
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(320.0, 40.0), egui::Sense::click());
     ui.painter().rect_filled(rect, 5.0, ROW_BG);
     ui.painter()
-        .rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0, if st.capturing_hotkey { ACCENT } else { CARD_BORDER }), StrokeKind::Inside);
+        .rect_stroke(rect, CornerRadius::same(5), Stroke::new(1.0_f32, if st.capturing_hotkey { ACCENT } else { CARD_BORDER }), StrokeKind::Inside);
 
     if resp.clicked() {
         st.capturing_hotkey = true;
@@ -543,7 +543,7 @@ fn shortcut_edit(ui: &mut egui::Ui, st: &mut SettingsState) -> bool {
             let w = galley.size().x + 16.0;
             let chip = Rect::from_min_size(Pos2::new(x, rect.center().y - 11.0), Vec2::new(w, 22.0));
             ui.painter().rect_filled(chip, 5.0, Color32::from_rgb(0x34, 0x34, 0x3c));
-            ui.painter().rect_stroke(chip, CornerRadius::same(5), Stroke::new(1.0, INPUT_BORDER), StrokeKind::Inside);
+            ui.painter().rect_stroke(chip, CornerRadius::same(5), Stroke::new(1.0_f32, INPUT_BORDER), StrokeKind::Inside);
             ui.painter().text(chip.center(), egui::Align2::CENTER_CENTER, label, fid.clone(), TEXT);
             x += w + 6.0;
         }
@@ -779,7 +779,7 @@ fn page_modes(ui: &mut egui::Ui, st: &mut SettingsState) {
                 let keys: Vec<String> = st.cfg.modes.keys().cloned().collect();
                 egui::Frame::NONE
                     .fill(Color32::from_rgb(0x2a, 0x2a, 0x31))
-                    .stroke(Stroke::new(1.0, INPUT_BORDER))
+                    .stroke(Stroke::new(1.0_f32, INPUT_BORDER))
                     .corner_radius(8.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
@@ -1207,7 +1207,7 @@ fn page_models(ui: &mut egui::Ui, st: &mut SettingsState, ctx: &egui::Context) {
             let sub = format!("{} \u{00b7} {} Mo", c.backend, c.size_mb);
             egui::Frame::NONE
                 .fill(ROW_BG)
-                .stroke(Stroke::new(1.0, CARD_BORDER))
+                .stroke(Stroke::new(1.0_f32, CARD_BORDER))
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
                 .show(ui, |ui| {
@@ -1393,7 +1393,7 @@ fn model_row(
 ) {
     egui::Frame::NONE
         .fill(ROW_BG)
-        .stroke(Stroke::new(1.0, CARD_BORDER))
+        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
         .corner_radius(8.0)
         .inner_margin(egui::Margin { left: 12, right: 12, top: 8, bottom: 8 })
         .show(ui, |ui| {
