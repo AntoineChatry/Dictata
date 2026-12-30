@@ -5,16 +5,30 @@
 //! only avoids reallocating the KV cache and compute buffers per chunk, without
 //! changing the result. Expected audio is mono 16 kHz `f32`.
 
+use std::borrow::Cow;
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperVadContext, WhisperVadContextParams, WhisperVadParams,
 };
 
 use super::AsrEngine;
 use crate::engine::error::AsrError;
 use crate::engine::types::{
     DevicePreference, EngineCapabilities, EngineConfig, LanguageSupport, Segment,
-    TranscribeControl, TranscribeOptions, TranscriptionResult,
+    SAMPLE_RATE, TranscribeControl, TranscribeOptions, TranscriptionResult,
 };
+
+/// Context kept around each speech span, so word edges are not clipped (100 ms).
+const VAD_PAD: usize = SAMPLE_RATE as usize / 10;
+/// Pauses shorter than this (after padding) are kept: only longer silences are
+/// dropped (3 s). Generous on purpose: a short word the VAD misses between two
+/// pauses is then still decoded, and whisper copes with such pauses.
+const VAD_MAX_GAP: usize = 3 * SAMPLE_RATE as usize;
+/// Silence inserted between two kept regions, as whisper.cpp does (100 ms).
+const VAD_JOIN: usize = SAMPLE_RATE as usize / 10;
 
 /// whisper.cpp backend. See [`AsrEngine`].
 pub struct WhisperEngine {
@@ -23,6 +37,9 @@ pub struct WhisperEngine {
     /// Config default language, applied as a fallback when a call does not force
     /// one (honours [`EngineConfig::default_language`]).
     default_language: Option<String>,
+    /// Silero VAD (ggml) and the path it came from, loaded on first use and
+    /// reused while the caller keeps passing the same model.
+    vad: Option<(PathBuf, WhisperVadContext)>,
     caps: EngineCapabilities,
 }
 
@@ -90,6 +107,7 @@ impl WhisperEngine {
             state,
             n_threads,
             default_language: config.default_language.clone(),
+            vad: None,
             caps: WhisperEngine::capabilities_static(),
         })
     }
@@ -103,6 +121,28 @@ impl WhisperEngine {
             supports_internal_vad: true,
             languages: LanguageSupport::Any,
         }
+    }
+
+    /// Speech regions of `audio` according to the ggml Silero model at `path`.
+    ///
+    /// Run here rather than through `FullParams::enable_vad`: whisper-rs decodes
+    /// with `whisper_full_with_state`, and whisper.cpp only honours that flag in
+    /// `whisper_full`, so it would be silently ignored.
+    fn speech_regions(&mut self, path: &Path, audio: &[f32]) -> Result<Vec<Range<usize>>, AsrError> {
+        if self.vad.as_ref().is_none_or(|(loaded, _)| loaded != path) {
+            let p = path
+                .to_str()
+                .ok_or_else(|| AsrError::Load("VAD model path is not valid UTF-8".into()))?;
+            let ctx = WhisperVadContext::new(p, WhisperVadContextParams::default())
+                .map_err(|e| AsrError::Load(format!("VAD model {p}: {e}")))?;
+            self.vad = Some((path.to_path_buf(), ctx));
+        }
+        let (_, ctx) = self.vad.as_mut().unwrap();
+        let leveled = level_for_vad(audio);
+        let spans = ctx
+            .segments_from_samples(WhisperVadParams::default(), &leveled)
+            .map_err(|e| AsrError::Transcribe(format!("VAD: {e}")))?;
+        Ok(merge_spans(spans.map(|s| (s.start, s.end)), audio.len()))
     }
 }
 
@@ -120,6 +160,25 @@ impl AsrEngine for WhisperEngine {
         // abort() the process. Borrows through untouched when already clean.
         let audio = super::sanitize_audio(audio);
         let audio = audio.as_ref();
+
+        // Optional VAD: drop the long silences before decoding. The kept regions
+        // are decoded together, in one call, so whisper keeps its context.
+        let regions = match opts.vad_model.as_deref() {
+            Some(vad) if vad.exists() => {
+                let regions = self.speech_regions(vad, audio)?;
+                if control.is_cancelled() {
+                    return Err(AsrError::Cancelled);
+                }
+                if regions.is_empty() {
+                    control.report_progress(100);
+                    return Ok(TranscriptionResult::default());
+                }
+                Some(regions)
+            }
+            _ => None,
+        };
+        let speech = regions.as_deref().map(|r| join_regions(audio, r));
+        let audio = speech.as_deref().unwrap_or(audio);
 
         let strategy = if opts.beam_size > 1 {
             SamplingStrategy::BeamSearch {
@@ -160,17 +219,6 @@ impl AsrEngine for WhisperEngine {
             params.set_single_segment(true);
         }
 
-        // Optional VAD: skip silence before decoding. The model path must be set
-        // BEFORE enabling (`enable_vad` panics otherwise), hence the guard on a
-        // readable, existing file. Default Silero params.
-        if let Some(vad) = opts.vad_model.as_deref()
-            && vad.exists()
-            && let Some(p) = vad.to_str()
-        {
-            params.set_vad_model_path(Some(p));
-            params.enable_vad(true);
-        }
-
         // Cooperative cancellation + progress through whisper.cpp's own callbacks.
         // Both are wired ONLY when the caller actually supplies a channel:
         // whisper-rs 0.16's `set_*_callback_safe` `Box::into_raw`s the closure and
@@ -203,6 +251,10 @@ impl AsrEngine for WhisperEngine {
         let n = self.state.full_n_segments();
         let mut text = String::new();
         let mut segments = Vec::new();
+        // In single-segment mode whisper.cpp reports the end of its 30 s window
+        // (always 30.00 s), not the end of the speech: clamp to the clip length
+        // so no segment claims time past the audio it was given.
+        let clip_secs = audio.len() as f32 / SAMPLE_RATE as f32;
         for i in 0..n {
             if let Some(seg) = self.state.get_segment(i)
                 && let Ok(s) = seg.to_str_lossy()
@@ -210,11 +262,18 @@ impl AsrEngine for WhisperEngine {
                 text.push_str(&s);
                 // whisper timestamps are in centiseconds (100 = 1 s), already
                 // absolute (whisper.cpp windows internally and reports on the
-                // full input's timeline).
+                // full input's timeline). With VAD that input is the joined
+                // speech: map back onto the original clip.
+                let end = (seg.end_timestamp() as f32 / 100.0).min(clip_secs);
+                let start = (seg.start_timestamp() as f32 / 100.0).min(end);
+                let original = |t: f32| match regions.as_deref() {
+                    Some(r) => original_time(t, r),
+                    None => t,
+                };
                 segments.push(Segment {
                     text: s.trim().to_string(),
-                    start: seg.start_timestamp() as f32 / 100.0,
-                    end: seg.end_timestamp() as f32 / 100.0,
+                    start: original(start),
+                    end: original(end),
                 });
             }
         }
@@ -259,6 +318,89 @@ fn fitted_audio_ctx(n_samples: usize) -> i32 {
     (step_s * FRAMES_PER_SEC).min(FULL) as i32
 }
 
+/// `audio` raised to a normal speech level, for the VAD only: on a quiet voice
+/// Silero misses words, which would then be dropped from the transcript.
+///
+/// The gain is local (each 100 ms block looks at the 1.5 s on either side), so a
+/// loud passage does not hide a quieter speaker elsewhere in the clip. The local
+/// level is the 5th loudest block (RMS), so a click does not pass for loud
+/// speech. Never attenuates, and the gain is capped.
+fn level_for_vad(audio: &[f32]) -> Cow<'_, [f32]> {
+    const BLOCK: usize = SAMPLE_RATE as usize / 10;
+    const REACH: usize = 15;
+    const TARGET_RMS: f32 = 0.2;
+    const MAX_GAIN: f32 = 50.0;
+    let rms: Vec<f32> = audio
+        .chunks(BLOCK)
+        .map(|b| (b.iter().map(|s| s * s).sum::<f32>() / b.len() as f32).sqrt())
+        .collect();
+    let gains: Vec<f32> = (0..rms.len())
+        .map(|i| {
+            let mut near = rms[i.saturating_sub(REACH)..(i + REACH + 1).min(rms.len())].to_vec();
+            near.sort_by(|a, b| b.total_cmp(a));
+            // Fewer blocks to look at (clip edges, short clip): a lower rank.
+            let level = near[(near.len() / 6).min(4)];
+            (TARGET_RMS / level.max(f32::MIN_POSITIVE)).clamp(1.0, MAX_GAIN)
+        })
+        .collect();
+    if gains.iter().all(|&g| g == 1.0) {
+        return Cow::Borrowed(audio);
+    }
+    // Interpolate between block starts: a stepped gain would sound like clicks.
+    let leveled = audio.iter().enumerate().map(|(i, s)| {
+        let (b, frac) = (i / BLOCK, (i % BLOCK) as f32 / BLOCK as f32);
+        let next = gains.get(b + 1).copied().unwrap_or(gains[b]);
+        (s * (gains[b] + (next - gains[b]) * frac)).clamp(-1.0, 1.0)
+    });
+    Cow::Owned(leveled.collect())
+}
+
+/// Turn VAD spans (centiseconds, in order) into padded sample ranges within
+/// `0..total`, merging the ones separated by less than [`VAD_MAX_GAP`].
+fn merge_spans(spans: impl Iterator<Item = (f32, f32)>, total: usize) -> Vec<Range<usize>> {
+    let samples = |cs: f32| (cs.max(0.0) * SAMPLE_RATE as f32 / 100.0) as usize;
+    let mut regions: Vec<Range<usize>> = Vec::new();
+    for (start, end) in spans {
+        let start = samples(start).saturating_sub(VAD_PAD);
+        let end = (samples(end) + VAD_PAD).min(total);
+        if start >= end {
+            continue;
+        }
+        match regions.last_mut() {
+            Some(last) if start <= last.end + VAD_MAX_GAP => last.end = last.end.max(end),
+            _ => regions.push(start..end),
+        }
+    }
+    regions
+}
+
+/// The kept regions back to back, separated by [`VAD_JOIN`] of silence.
+fn join_regions(audio: &[f32], regions: &[Range<usize>]) -> Vec<f32> {
+    let mut out = Vec::new();
+    for r in regions {
+        if !out.is_empty() {
+            out.resize(out.len() + VAD_JOIN, 0.0);
+        }
+        out.extend_from_slice(&audio[r.clone()]);
+    }
+    out
+}
+
+/// Map a time (seconds) in the output of [`join_regions`] back onto the original
+/// clip. A time inside an inserted silence maps to the start of the next region.
+fn original_time(t: f32, regions: &[Range<usize>]) -> f32 {
+    let mut pos = (t * SAMPLE_RATE as f32) as usize;
+    let mut mapped = 0;
+    for r in regions {
+        mapped = r.start + pos.min(r.len());
+        if pos <= r.len() {
+            break;
+        }
+        pos = pos.saturating_sub(r.len() + VAD_JOIN);
+    }
+    mapped as f32 / SAMPLE_RATE as f32
+}
+
 /// Effective language for a call: the call's own choice wins, otherwise the
 /// engine's config default, otherwise `None` (whisper auto-detect). Kept pure so
 /// the fallback precedence is unit-testable without a model.
@@ -268,7 +410,10 @@ fn resolve_language<'a>(call: Option<&'a str>, default: Option<&'a str>) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::{fitted_audio_ctx, resolve_language};
+    use super::{
+        VAD_JOIN, fitted_audio_ctx, join_regions, level_for_vad, merge_spans, original_time,
+        resolve_language,
+    };
 
     const RATE: usize = 16_000;
 
@@ -280,6 +425,59 @@ mod tests {
         assert_eq!(resolve_language(None, Some("german")), Some("german"));
         // Neither: None, i.e. whisper auto-detect.
         assert_eq!(resolve_language(None, None), None);
+    }
+
+    #[test]
+    fn vad_level_lifts_a_quiet_voice_despite_a_click() {
+        let voice = |amp: f32| -> Vec<f32> {
+            (0..2 * RATE).map(|i| if i % 2 == 0 { amp } else { -amp }).collect()
+        };
+        // Normal level: untouched, no copy.
+        assert!(matches!(level_for_vad(&voice(0.3)), std::borrow::Cow::Borrowed(_)));
+        // Quiet voice with a full-scale click: still lifted to the target.
+        let mut quiet = voice(0.02);
+        quiet[..80].fill(1.0);
+        let out = level_for_vad(&quiet);
+        assert!((out[RATE].abs() - 0.2).abs() < 0.001, "got {}", out[RATE]);
+        assert!(out.iter().all(|s| s.abs() <= 1.0));
+        // A quiet voice after a loud one is lifted, the loud one left alone.
+        let two = [voice(0.5), voice(0.5), voice(0.02), voice(0.02)].concat();
+        let out = level_for_vad(&two);
+        assert_eq!(out[RATE], 0.5);
+        assert!((out[7 * RATE].abs() - 0.2).abs() < 0.001, "got {}", out[7 * RATE]);
+        // Digital silence and an empty clip stay as they are.
+        assert!(level_for_vad(&[0.0; 3200]).iter().all(|&s| s == 0.0));
+        assert!(level_for_vad(&[]).is_empty());
+    }
+
+    #[test]
+    fn vad_spans_are_padded_merged_and_clamped() {
+        // Centiseconds: two spans 0.4 s apart merge, a 5 s silence splits, and the
+        // padding stays within the clip.
+        let spans = [(5.0, 100.0), (140.0, 200.0), (700.0, 795.0)];
+        let regions = merge_spans(spans.into_iter(), 8 * RATE);
+        assert_eq!(regions, vec![0..RATE * 21 / 10, RATE * 69 / 10..8 * RATE]);
+        assert!(merge_spans(std::iter::empty(), RATE).is_empty());
+    }
+
+    #[test]
+    fn joined_speech_maps_back_to_the_original_timeline() {
+        let audio = vec![0.5; 10 * RATE];
+        let regions = [RATE..2 * RATE, 6 * RATE..8 * RATE];
+        let joined = join_regions(&audio, &regions);
+        assert_eq!(joined.len(), 3 * RATE + VAD_JOIN);
+        assert!(joined[RATE..RATE + VAD_JOIN].iter().all(|&s| s == 0.0));
+
+        let near = |t: f32, want: f32| {
+            let got = original_time(t, &regions);
+            assert!((got - want).abs() < 0.001, "{t} s -> {got} s, expected {want} s");
+        };
+        near(0.0, 1.0);
+        near(1.0, 2.0);
+        near(1.05, 6.0); // inside the inserted silence
+        near(1.6, 6.5);
+        near(3.1, 8.0);
+        near(9.0, 8.0); // past the end: clamped
     }
 
     #[test]

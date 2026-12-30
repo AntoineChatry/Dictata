@@ -304,6 +304,9 @@ pub fn download_bundle(
 pub const VAD_MODEL_FILE: &str = "ggml-silero-v5.1.2.bin";
 const VAD_MODEL_URL: &str =
     "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v5.1.2.bin";
+/// Exact size of [`VAD_MODEL_FILE`]. whisper.cpp does not detect a truncated VAD
+/// model: it may abort the process, hang, or drop speech.
+const VAD_MODEL_BYTES: u64 = 885_098;
 
 pub fn vad_model_path(model_dir: &str) -> PathBuf {
     Path::new(model_dir).join(VAD_MODEL_FILE)
@@ -342,6 +345,10 @@ pub fn download_silero_onnx(
     download_url(model_dir, SILERO_ONNX_URL, SILERO_ONNX_FILE, progress)
 }
 
+fn vad_model_is_complete(path: &Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == VAD_MODEL_BYTES)
+}
+
 /// Resolve the VAD model to hand to a transcription, fetching it on first use.
 /// `None` when `vad_enabled` is off or the model could not be obtained.
 ///
@@ -361,10 +368,10 @@ pub fn resolve_vad_path(model_dir: &str, model_path: &Path, vad_enabled: bool) -
     );
     if is_whisper {
         let p = vad_model_path(model_dir);
-        if !p.exists() {
+        if !vad_model_is_complete(&p) {
             let _ = download_vad(model_dir, |_, _| {});
         }
-        p.exists().then_some(p)
+        vad_model_is_complete(&p).then_some(p)
     } else {
         #[cfg(feature = "vad")]
         {
@@ -749,6 +756,19 @@ mod tests {
         let mut names = model_names(&files);
         names.sort();
         assert_eq!(names, vec!["base".to_string(), "whisper-large-zh.bin".to_string()]);
+    }
+
+    #[test]
+    fn a_truncated_vad_model_is_not_complete() {
+        let path = std::env::temp_dir().join(format!("dictata_vad_{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(!vad_model_is_complete(&path));
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(VAD_MODEL_BYTES - 1).unwrap();
+        assert!(!vad_model_is_complete(&path));
+        file.set_len(VAD_MODEL_BYTES).unwrap();
+        assert!(vad_model_is_complete(&path));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
