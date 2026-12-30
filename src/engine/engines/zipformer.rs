@@ -249,32 +249,19 @@ impl ZipformerEngine {
             .map_err(|e| AsrError::Transcribe(format!("zipformer joiner output: {e}")))?;
         Ok(logits.to_vec())
     }
-}
 
-impl AsrEngine for ZipformerEngine {
-    fn transcribe(
+    /// Transcribe one bounded window (see the windowing in `transcribe`): fbank,
+    /// encoder, then greedy search from a fresh decoder context.
+    fn decode_window(
         &mut self,
         audio: &[f32],
-        _opts: &TranscribeOptions,
         control: &TranscribeControl,
-    ) -> Result<TranscriptionResult, AsrError> {
-        if audio.is_empty() {
-            return Ok(TranscriptionResult::default());
-        }
-        if control.is_cancelled() {
-            return Err(AsrError::Cancelled);
-        }
-        control.report_progress(0);
-
-        // Enforce the audio contract; a NaN/Inf sample poisons the fbank.
-        let audio = super::sanitize_audio(audio);
-        let audio = audio.as_ref();
-
+    ) -> Result<String, AsrError> {
         // 1) fbank features -> [1, T, NUM_MEL].
         let (feats, frames) = self.compute_features(audio)?;
         if frames == 0 {
             // Fewer than one full frame of audio: nothing to transcribe.
-            return Ok(TranscriptionResult::default());
+            return Ok(String::new());
         }
 
         if control.is_cancelled() {
@@ -313,13 +300,9 @@ impl AsrEngine for ZipformerEngine {
         let mut decoder_out = self.run_decoder(&hyp)?;
 
         for t in 0..enc_frames {
-            // Cancellation is cheap; check every frame. Progress is coarse (every
-            // 64 frames ~= 2.5 s of audio at the usual 40 ms encoder stride).
+            // Cancellation is cheap; check every frame.
             if control.is_cancelled() {
                 return Err(AsrError::Cancelled);
-            }
-            if t % 64 == 0 {
-                control.report_progress((t as u64 * 100 / enc_frames as u64) as u8);
             }
 
             let frame = &encoder_out[t * enc_dim..(t + 1) * enc_dim];
@@ -331,10 +314,59 @@ impl AsrEngine for ZipformerEngine {
                 decoder_out = self.run_decoder(ctx)?;
             }
         }
-        control.report_progress(100);
 
         // Strip the initial `context_size` blanks; the rest is the transcript.
-        let text = tokens_to_text(&hyp[self.context_size..], &self.tokens);
+        Ok(tokens_to_text(&hyp[self.context_size..], &self.tokens))
+    }
+}
+
+impl AsrEngine for ZipformerEngine {
+    fn transcribe(
+        &mut self,
+        audio: &[f32],
+        _opts: &TranscribeOptions,
+        control: &TranscribeControl,
+    ) -> Result<TranscriptionResult, AsrError> {
+        if audio.is_empty() {
+            return Ok(TranscriptionResult::default());
+        }
+        if control.is_cancelled() {
+            return Err(AsrError::Cancelled);
+        }
+        control.report_progress(0);
+
+        // Enforce the audio contract; a NaN/Inf sample poisons the fbank.
+        let audio = super::sanitize_audio(audio);
+        let audio = audio.as_ref();
+
+        // The encoder takes the whole sequence at once and its positional encoding
+        // is bounded: past ~40 s the graph fails outright (Reshape node). Window
+        // the audio into bounded chunks (<= 32 s, cut on the least-bad energy dip)
+        // like the other ONNX backends, decode each and concatenate. Every sample
+        // is decoded exactly once (no overlap).
+        let mut text = String::new();
+        let total = audio.len();
+        let mut start = 0;
+        while start < total {
+            if control.is_cancelled() {
+                return Err(AsrError::Cancelled);
+            }
+            control.report_progress((start as u64 * 100 / total as u64) as u8);
+
+            let rest = &audio[start..];
+            let cut = super::find_min_rms_cut(rest);
+            start += cut;
+
+            let piece = self.decode_window(&rest[..cut], control)?;
+            if !piece.is_empty() {
+                if !text.is_empty() {
+                    text.push(' ');
+                }
+                text.push_str(&piece);
+            }
+        }
+        control.report_progress(100);
+
         Ok(TranscriptionResult {
             text,
             // A transducer does not detect or expose a language tag.
@@ -358,7 +390,7 @@ fn build_session(path: &Path) -> Result<Session, AsrError> {
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, 8);
-    Session::builder()
+    Session::builder(crate::engine::ort_env::environment()?)
         .map_err(|e| AsrError::Load(format!("{e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| AsrError::Load(format!("{e}")))?

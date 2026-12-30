@@ -65,6 +65,7 @@ impl ParakeetEngine {
             .clamp(1, 8);
 
         let exec = ExecutionConfig::new()
+            .with_environment(crate::engine::ort_env::environment()?.clone())
             .with_execution_provider(select_provider(config.device))
             .with_intra_threads(n_threads as usize);
 
@@ -185,7 +186,7 @@ impl AsrEngine for ParakeetEngine {
 /// `DirectML` is only nameable when the crate is built with the
 /// `parakeet-directml` feature (the `parakeet-rs` enum variant is itself gated);
 /// otherwise we stay on CPU.
-fn select_provider(device: DevicePreference) -> ExecutionProvider {
+pub(super) fn select_provider(device: DevicePreference) -> ExecutionProvider {
     match device {
         DevicePreference::Cpu => ExecutionProvider::Cpu,
         DevicePreference::Auto | DevicePreference::Gpu => {

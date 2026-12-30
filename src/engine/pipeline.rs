@@ -1,8 +1,8 @@
 //! VAD-gated transcription pipeline (feature `vad`).
 //!
 //! Composes the shared Silero [`crate::engine::vad`] with any [`AsrEngine`]: detect the
-//! speech regions, transcribe each one in turn, drop the silence, and stitch the
-//! pieces back onto the **original** timeline. This is the single place the crate
+//! speech regions, group the close ones, transcribe each group in turn, drop the
+//! silence, and stitch the pieces back onto the **original** timeline. This is the single place the crate
 //! wires a VAD and a backend together; like [`crate::engine::vad`] and [`crate::engine::diarize`]
 //! it lives *beside* the trait, never inside it, so the engines stay unaware of
 //! it and the caller opts in explicitly.
@@ -13,28 +13,70 @@
 //! - backends that emit timed [`Segment`]s (whisper, Parakeet) — each segment is
 //!   shifted from span-local time onto the global timeline;
 //! - backends that emit none (Zipformer, SenseVoice, Moonshine) — one segment is
-//!   synthesized per speech span, so the returned [`TranscriptionResult`] always
-//!   carries a coherent timeline regardless of backend.
+//!   synthesized per transcribed group, so the returned [`TranscriptionResult`]
+//!   always carries a coherent timeline regardless of backend.
+//!
+//! # Grouping
+//!
+//! The VAD splits at every short pause, so a single sentence can come out as
+//! several sub-second spans. Transcribed one by one, such a span carries too
+//! little context: a lone 0.4 s "ask" comes back as "Yes." on both whisper and
+//! Parakeet, and the tight edges clip word endings. So spans are padded by
+//! 100 ms and merged while the pause between them is under 1 s and the group
+//! stays within 30 s (whisper's window). Longer silences are still skipped.
 
 use crate::engine::AsrEngine;
 use crate::engine::error::AsrError;
 use crate::engine::types::{
     SAMPLE_RATE, Segment, TranscribeControl, TranscribeOptions, TranscriptionResult,
 };
-use crate::engine::vad::SileroVad;
+use crate::engine::vad::{SileroVad, SpeechSegment};
+
+/// Context kept around each speech span, so word edges are not clipped.
+const GROUP_PAD_MS: usize = 100;
+/// Spans separated by a shorter pause (after padding) are transcribed together.
+const GROUP_MAX_GAP_MS: usize = 1_000;
+/// Upper bound on a merged group, matching whisper's 30 s window (Parakeet
+/// windows at <= 32 s internally). A single VAD span longer than this is passed
+/// through unchanged.
+const GROUP_MAX_LEN_MS: usize = 30_000;
+
+/// Pad the VAD spans and merge the close ones (see the module docs). Groups are
+/// in order, never overlap, and stay within `0..total`.
+fn group_spans(spans: &[SpeechSegment], total: usize) -> Vec<SpeechSegment> {
+    let ms = |v: usize| v * SAMPLE_RATE as usize / 1_000;
+    let (pad, max_gap, max_len) = (ms(GROUP_PAD_MS), ms(GROUP_MAX_GAP_MS), ms(GROUP_MAX_LEN_MS));
+    let mut groups: Vec<SpeechSegment> = Vec::new();
+    for s in spans.iter().filter(|s| !s.is_empty()) {
+        let mut start = s.start.saturating_sub(pad);
+        let end = (s.end + pad).min(total);
+        if let Some(last) = groups.last_mut() {
+            if start <= last.end + max_gap && end - last.start <= max_len {
+                last.end = last.end.max(end);
+                continue;
+            }
+            // Not merged: never re-transcribe samples the previous group covers.
+            start = start.max(last.end);
+        }
+        if start < end {
+            groups.push(SpeechSegment { start, end });
+        }
+    }
+    groups
+}
 
 /// Transcribe `audio` (mono 16 kHz `f32`) through `engine`, gated by `vad`.
 ///
-/// Runs the VAD to find speech regions, transcribes only those through `engine`,
-/// concatenates the text and places every segment onto the original timeline
+/// Runs the VAD to find speech regions, groups the close ones (see the module
+/// docs), transcribes only those groups through `engine`, concatenates the text and places every segment onto the original timeline
 /// (see the module docs). Silence is dropped, so on sparse audio the backend
 /// sees far fewer samples than the whole clip.
 ///
 /// Empty or all-silence audio returns an empty [`TranscriptionResult`] without
-/// error. Cancellation is checked before each span (and forwarded into the
-/// backend, so a long span stays interruptible); progress is reported as the
-/// fraction of *speech* samples already transcribed and always ends at 100 on
-/// success. `detected_language` is the first one any span reports.
+/// error. Cancellation is checked before each group (and forwarded into the
+/// backend, so a long group stays interruptible); progress is reported as the
+/// fraction of grouped samples already transcribed and always ends at 100 on
+/// success. `detected_language` is the first one any group reports.
 pub fn transcribe_with_vad(
     engine: &mut dyn AsrEngine,
     vad: &mut SileroVad,
@@ -45,7 +87,7 @@ pub fn transcribe_with_vad(
     if audio.is_empty() {
         return Ok(TranscriptionResult::default());
     }
-    let spans = vad.segments(audio)?;
+    let spans = group_spans(&vad.segments(audio)?, audio.len());
     let total_speech: usize = spans.iter().map(|s| s.len()).sum();
     if total_speech == 0 {
         return Ok(TranscriptionResult::default());
@@ -231,5 +273,51 @@ mod tests {
         // No spurious separator, no synthesized empty segment.
         assert_eq!(text, "kept");
         assert!(segments.is_empty());
+    }
+
+    /// Samples per millisecond at 16 kHz.
+    const MS: usize = 16;
+
+    fn sp(start_ms: usize, end_ms: usize) -> SpeechSegment {
+        SpeechSegment { start: start_ms * MS, end: end_ms * MS }
+    }
+
+    #[test]
+    fn spans_split_by_short_pauses_are_merged_into_one_padded_group() {
+        // The JFK case: "...Americans" | "ask" | "not" | "what your country..."
+        let spans = [sp(290, 2_238), sp(3_330, 3_774), sp(4_002, 4_350), sp(5_378, 7_646)];
+        let groups = group_spans(&spans, 11_000 * MS);
+        assert_eq!(groups, vec![sp(190, 7_746)]);
+    }
+
+    #[test]
+    fn a_long_silence_still_splits_groups() {
+        let spans = [sp(1_000, 2_000), sp(5_000, 6_000)];
+        let groups = group_spans(&spans, 10_000 * MS);
+        assert_eq!(groups, vec![sp(900, 2_100), sp(4_900, 6_100)]);
+    }
+
+    #[test]
+    fn a_group_never_exceeds_the_length_cap() {
+        // 20 s + short pause + 20 s: merging would make a 40 s group.
+        let spans = [sp(0, 20_000), sp(20_500, 40_500)];
+        let groups = group_spans(&spans, 41_000 * MS);
+        assert_eq!(groups.len(), 2);
+        assert!(groups.iter().all(|g| g.len() <= GROUP_MAX_LEN_MS * MS));
+        // Padding may not make the second group re-cover the first one's samples.
+        assert_eq!(groups[1].start, groups[0].end.max(20_400 * MS));
+        assert!(groups[0].end <= groups[1].start);
+    }
+
+    #[test]
+    fn padding_is_clamped_to_the_audio_bounds() {
+        let spans = [sp(20, 980)];
+        let groups = group_spans(&spans, 1_000 * MS);
+        assert_eq!(groups, vec![sp(0, 1_000)]);
+    }
+
+    #[test]
+    fn no_spans_yield_no_groups() {
+        assert!(group_spans(&[], 1_000 * MS).is_empty());
     }
 }

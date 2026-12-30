@@ -8,9 +8,10 @@
 //!
 //! # Model
 //!
-//! Bring a **Silero VAD v5** ONNX model (`silero_vad.onnx`, ~2 MB, from
-//! [snakers4/silero-vad](https://github.com/snakers4/silero-vad)). It is not
-//! bundled — download it separately, like the ASR models. The v5 graph takes a
+//! Bring a **Silero VAD v5 or v6** ONNX model (`silero_vad.onnx`, ~2 MB, from
+//! [snakers4/silero-vad](https://github.com/snakers4/silero-vad)); v6 keeps the
+//! v5 graph interface and loads unchanged. It is not bundled — download it
+//! separately, like the ASR models. The v5 graph takes a
 //! 576-sample input (64 samples of lookback context + a 512-sample hop) plus a
 //! recurrent `state`, and a sample-rate input.
 //!
@@ -126,7 +127,7 @@ impl SileroVad {
             return Err(AsrError::ModelNotFound(path.display().to_string()));
         }
 
-        let session: Session = Session::builder()
+        let session: Session = Session::builder(crate::engine::ort_env::environment()?)
             .map_err(|e| AsrError::Load(format!("{e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| AsrError::Load(format!("{e}")))?

@@ -143,7 +143,7 @@ impl SenseVoiceEngine {
             .unwrap_or(4)
             .clamp(1, 8);
 
-        let session: Session = Session::builder()
+        let session: Session = Session::builder(crate::engine::ort_env::environment()?)
             .map_err(|e| AsrError::Load(format!("{e}")))?
             .with_optimization_level(GraphOptimizationLevel::Level3)
             .map_err(|e| AsrError::Load(format!("{e}")))?

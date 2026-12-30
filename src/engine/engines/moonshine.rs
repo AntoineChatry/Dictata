@@ -392,7 +392,7 @@ fn build_session(path: &Path) -> Result<Session, AsrError> {
         .map(|n| n.get())
         .unwrap_or(4)
         .clamp(1, 8);
-    Session::builder()
+    Session::builder(crate::engine::ort_env::environment()?)
         .map_err(|e| AsrError::Load(format!("{e}")))?
         .with_optimization_level(GraphOptimizationLevel::Level3)
         .map_err(|e| AsrError::Load(format!("{e}")))?

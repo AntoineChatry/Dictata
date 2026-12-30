@@ -26,8 +26,8 @@ whisper-rs = "0.16.0"
 thiserror = "2"
 # Optional engine backends, each isolating its heavy native deps behind a
 # feature. All off by default: the default (whisper/vulkan) build pulls none.
-parakeet-rs = { version = "0.3", optional = true }
-ort = { version = "=2.0.0-rc.13", default-features = false, features = [
+parakeet-rs = { version = "0.4.4", optional = true }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
     "std",
     "download-binaries",
     "copy-dylibs",
@@ -45,11 +45,13 @@ vulkan = ["whisper", "whisper-rs/vulkan"]
 # (transcriber.rs), so `whisper` only gates the engine's whisper backend module,
 # not the crate — hence `[]`, not `dep:whisper-rs`.
 whisper = []
-parakeet = ["dep:parakeet-rs"]
+parakeet = ["dep:parakeet-rs", "dep:ort"]
 parakeet-directml = ["parakeet", "parakeet-rs/directml"]
 resample = []
 vad = ["dep:ort"]
 diarize = ["parakeet", "parakeet-rs/sortformer"]
+# Live transcription (engine::streaming, Nemotron). Not wired into the app yet.
+streaming = ["parakeet"]
 sensevoice = ["dep:ort", "dep:realfft"]
 moonshine = ["dep:ort"]
 zipformer = ["dep:ort", "dep:kaldi-native-fbank"]

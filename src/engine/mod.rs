@@ -14,9 +14,11 @@
 //! # Execution model
 //!
 //! The trait is **synchronous**: transcription runs on a worker thread on the
-//! caller's side (no async runtime). *Streaming* (splitting on pauses,
-//! incremental insertion) is **orchestrated by the caller**, which calls
-//! [`AsrEngine::transcribe`] per chunk; the engine stays stateless between calls.
+//! caller's side (no async runtime). An [`AsrEngine`] stays stateless between
+//! calls: to transcribe as the user speaks, the caller can cut audio on pauses
+//! and call [`AsrEngine::transcribe`] per chunk. For true live transcription,
+//! the `streaming` feature adds a separate, stateful `streaming::StreamingEngine`
+//! trait that is fed audio as it is captured and returns text incrementally.
 //!
 //! # Example
 //!
@@ -35,10 +37,20 @@
 pub mod diarize;
 pub mod engines;
 pub mod error;
+#[cfg(any(
+    feature = "vad",
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
+mod ort_env;
 #[cfg(feature = "vad")]
 pub mod pipeline;
 #[cfg(feature = "resample")]
 pub mod resample;
+#[cfg(feature = "streaming")]
+pub mod streaming;
 pub mod types;
 #[cfg(feature = "vad")]
 pub mod vad;

@@ -17,6 +17,11 @@ mod parakeet;
 #[cfg(feature = "parakeet")]
 pub use parakeet::ParakeetEngine;
 
+#[cfg(feature = "streaming")]
+mod nemotron;
+#[cfg(feature = "streaming")]
+pub use nemotron::NemotronEngine;
+
 #[cfg(feature = "sensevoice")]
 mod sensevoice;
 #[cfg(feature = "sensevoice")]
@@ -287,29 +292,49 @@ pub(crate) fn sanitize_audio(audio: &[f32]) -> Cow<'_, [f32]> {
 
 /// Hard cap on a transcription window's length, in samples (30 s). No window
 /// ever exceeds this, which is what bounds the ONNX Runtime arena.
-#[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+#[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
 pub(crate) const WINDOW_SAMPLES: usize = 30 * crate::engine::types::SAMPLE_RATE as usize;
 /// A clip up to this length (32 s) is transcribed in a single window. Set above
 /// `WINDOW_SAMPLES` on purpose: whenever we DO split, the remainder after a cut
 /// in the [25 s, 30 s] band is then always >= 2 s. A very short trailing window
 /// (a few hundred ms) makes the model hallucinate; this removes that case by
 /// construction, at the cost of one window occasionally reaching 32 s.
-#[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+#[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
 pub(crate) const SINGLE_WINDOW_MAX_SAMPLES: usize = 32 * crate::engine::types::SAMPLE_RATE as usize;
 /// Start of the cut-point search band (25 s). We only look for an energy dip
 /// between 25 and 30 s: past 25 s of speech we want to cut, but at the best spot
 /// in that band.
-#[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+#[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
 pub(crate) const SEARCH_START_SAMPLES: usize = 25 * crate::engine::types::SAMPLE_RATE as usize;
 /// RMS analysis block size (100 ms).
-#[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+#[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
 const RMS_BLOCK: usize = crate::engine::types::SAMPLE_RATE as usize / 10;
 
 /// Cut position (in samples) of the next window within `rest`.
 ///
 /// Shared by every backend that feeds ONNX Runtime the WHOLE sequence at once
-/// (Parakeet, SenseVoice, Moonshine): the arena never returns its peak to the
-/// OS, so a long clip must be split into bounded windows and freed between
+/// (Parakeet, SenseVoice, Moonshine, Zipformer): the arena never returns its peak
+/// to the OS, so a long clip must be split into bounded windows and freed between
 /// passes. These are also short-form models (trained on <= 30 s), so windowing
 /// is a correctness fix too, not only a memory one.
 ///
@@ -320,7 +345,12 @@ const RMS_BLOCK: usize = crate::engine::types::SAMPLE_RATE as usize / 10;
 /// out (continuous speech), the hard cap at 30 s applies — the window is always
 /// bounded. Always `>= 25 s` once `rest` exceeds `SINGLE_WINDOW_MAX_SAMPLES`, so
 /// the calling loop always makes progress.
-#[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+#[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
 pub(crate) fn find_min_rms_cut(rest: &[f32]) -> usize {
     if rest.len() <= SINGLE_WINDOW_MAX_SAMPLES {
         return rest.len();
@@ -507,17 +537,32 @@ mod tests {
         assert!(out.iter().all(|s| s.is_finite() && (-1.0..=1.0).contains(s)));
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     const RATE: usize = crate::engine::types::SAMPLE_RATE as usize;
 
     /// `secs` seconds of a signal at amplitude `amp` (0.0 = silence).
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     fn tone(secs: f32, amp: f32) -> Vec<f32> {
         let n = (RATE as f32 * secs) as usize;
         (0..n).map(|i| if i % 2 == 0 { amp } else { -amp }).collect()
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     #[test]
     fn cut_takes_the_whole_clip_when_it_fits_in_one_window() {
         // <= 32 s: a single call, cut = full length (identical to the old path).
@@ -526,7 +571,12 @@ mod tests {
         assert_eq!(find_min_rms_cut(&tone(32.0, 0.3)), 32 * RATE);
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     #[test]
     fn cut_falls_on_the_quietest_block_in_the_search_band() {
         // 33 s of loud speech with a silence gap at 26.0 s: the cut must land in
@@ -542,7 +592,12 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     #[test]
     fn cut_stays_within_the_search_band_on_continuous_speech() {
         // Continuous speech with no dip: the cut stays bounded to [25 s, 30 s],
@@ -554,7 +609,12 @@ mod tests {
         );
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     #[test]
     fn a_split_never_leaves_a_tiny_trailing_window() {
         // Whenever the clip is split, the remainder must be >= 2 s, so the last
@@ -570,7 +630,12 @@ mod tests {
         }
     }
 
-    #[cfg(any(feature = "parakeet", feature = "sensevoice", feature = "moonshine"))]
+    #[cfg(any(
+    feature = "parakeet",
+    feature = "sensevoice",
+    feature = "moonshine",
+    feature = "zipformer"
+))]
     #[test]
     fn cut_always_makes_progress() {
         // Every cut is > 0, so the windowing loop always advances.
